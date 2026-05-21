@@ -1,20 +1,25 @@
 # APMS — Advanced Performance Management Suite
 
-[![Download](https://img.shields.io/github/v/release/ItsMattsTheWolf/APMS?label=Download&style=for-the-badge&logo=github)](https://github.com/ItsMattsTheWolf/APMS/releases/latest/download/Clean.zip)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-blue?style=for-the-badge&logo=windows)
-![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?style=for-the-badge&logo=powershell)
-![License](https://img.shields.io/github/license/ItsMattsTheWolf/APMS?style=for-the-badge)
+## Version 1.2.9
 
-A Windows cleanup and optimization tool with a native GUI. Removes junk files, repairs your Windows image, debloats pre-installed apps, and generates a full HTML report — all in a single PowerShell script with no external dependencies.
+[![Download](https://img.shields.io/github/v/release/ItsMattsTheWolf/APMS?label=Download&style=for-the-badge&logo=github)](https://github.com/ItsMattsTheWolf/APMS/releases/latest/download/Clean.zip)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE.md)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-informational?style=for-the-badge&logo=windows)](https://github.com/ItsMattsTheWolf/APMS)
+
+A Windows cleanup, debloat and maintenance tool with a native dark-mode GUI. Select exactly what you want to clean or tweak, run it, and get a full HTML report — no installation required.
 
 ---
 
-## What's new in 1.2.8
+## What's new in 1.2.9
 
-- **WPF GUI** — native Windows interface with three dedicated pages (Cleanup, Debloat, Tools)
-- **Debloat module** — disable telemetry, remove bloatware apps, silence Edge ads, lock screen tips, and suggested content
-- **Preset toolbar** — one-click *Select All*, *Clear Selection*, and *Safe Defaults* presets
-- **`-Debloat` parameter** — run the full debloat pass from the command line without opening the GUI
+- **WPF GUI** — native dark-mode window with 3-page wizard (Cleanup, Debloat, Tools)
+- **Debloat module** — disable telemetry, suggestions, lock screen tips, Edge ads, and remove pre-installed apps
+- **WinToys-inspired tools** — Boost Mode, Repair Tools, and Startup Manager
+- **Async execution** — modules run on a background thread; the UI stays responsive
+- **Results screen** — per-module status, time, space freed, and a direct link to the HTML report
+- **English / Spanish** — language selector with persistent preference
+- **Draggable custom title bar** with minimize and close controls
+- **Tooltips** on every option explaining what it does and any caveats
 
 ---
 
@@ -28,8 +33,8 @@ A Windows cleanup and optimization tool with a native GUI. Removes junk files, r
 
 ## Installation
 
-1. Download and extract `Clean.zip` from the [latest release](https://github.com/ItsMattsTheWolf/APMS/releases/latest/download/Clean.zip).
-2. Run `Launch_APMS.bat` to open the GUI, **or** run `CreateShortcut.ps1` to pin a desktop shortcut.
+1. Download `Clean.zip` from the latest release and extract it anywhere.
+2. Run `Launch_APMS.bat` to open the GUI, or `CreateShortcut.ps1` to add a desktop shortcut.
 
 No additional installation or external dependencies required.
 
@@ -37,23 +42,23 @@ No additional installation or external dependencies required.
 
 ## Usage
 
-### GUI (recommended)
+### GUI mode
 
 ```bat
 Launch_APMS.bat
 ```
 
-Opens the WPF interface. Select modules across three pages and click **Run**.
+Opens the 3-page wizard. Select modules on each page, click **Run** on page 3, and watch the progress screen. When done, open the HTML report or click **Run Again** to go back.
 
-### Silent / automated
+### Silent mode (automated / scheduled)
 
 ```bat
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "APMS.ps1" -Silent -Full
 ```
 
-`Launch_APMS.vbs` does exactly this in the background with no window shown — useful for scheduled tasks.
+`Launch_APMS.vbs` does the same with no visible window — used by the scheduled task.
 
-### Parameters
+### Available parameters
 
 | Parameter           | Description                                              |
 |---------------------|----------------------------------------------------------|
@@ -61,84 +66,103 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "APMS.ps1" -Silent -Full
 | `-Temp`             | Cleans temporary files only                              |
 | `-Browser`          | Cleans browser cache only                                |
 | `-WindowsUpdate`    | Cleans Windows Update cache only                         |
-| `-DISM`             | Runs DISM RestoreHealth only                             |
+| `-DISM`             | Runs DISM scan only                                      |
 | `-SFC`              | Runs SFC scan only                                       |
-| `-Telemetry`        | Saves a hardware snapshot only                           |
-| `-Debloat`          | Runs the full debloat pass only                          |
-| `-Silent`           | Suppresses console output (ideal for scheduled tasks)    |
+| `-Telemetry`        | Generates hardware snapshot only                         |
+| `-Debloat`          | Runs all debloat modules only                            |
+| `-Silent`           | No console output (ideal for scheduled tasks)            |
 | `-SkipRestorePoint` | Skips system restore point creation                      |
 
 ---
 
-## Modules
+## Pages
 
-### Cleanup
+### Page 1 — Cleanup
 
-| Module                  | What it does                                                                 |
-|-------------------------|------------------------------------------------------------------------------|
-| Temporary Files         | Empties `%TEMP%`, `C:\Windows\Temp`, and `C:\Temp`                           |
-| Browser Cache           | Chrome, Edge, and Firefox (all profiles)                                     |
-| Windows Update          | Cleans `SoftwareDistribution\Download`, restarting required services         |
-| Delivery Optimization   | Removes Windows delivery optimization cache files                            |
-| WER Reports             | Deletes Windows Error Reporting data                                         |
-| GPU Shader Cache        | Clears D3D and NVIDIA cache (DXCache / GLCache)                              |
-| Defender History        | Removes Windows Defender scan history                                        |
-| Memory Dumps            | Deletes minidumps and `MEMORY.DMP`                                           |
-| Prefetch                | Clears application prefetch files                                            |
-| DNS Cache               | Runs `ipconfig /flushdns`                                                    |
-| Recycle Bin             | Empties the recycle bin                                                      |
-| WinSxS                  | Optimizes the component store via DISM (requires 10 GB free)                 |
-| DISM                    | Repairs the Windows image with `RestoreHealth`                               |
-| SFC                     | Verifies and repairs system files with `sfc /scannow`                        |
+| Module                | Description                                                          |
+|-----------------------|----------------------------------------------------------------------|
+| Temporary Files       | Empties `%TEMP%`, `C:\Windows\Temp`, and `C:\Temp`                  |
+| DNS Cache             | Flushes the DNS resolver cache                                       |
+| Recycle Bin           | Empties the recycle bin                                              |
+| Prefetch              | Clears application prefetch files                                    |
+| Memory Dumps          | Deletes `MEMORY.DMP` and minidumps                                   |
+| Browser Cache         | Chrome, Edge, and Firefox (all profiles)                             |
+| Windows Update        | Cleans `SoftwareDistribution\Download`, restarts required services   |
+| Delivery Optimization | Removes peer-to-peer update sharing cache                            |
+| WER Reports           | Deletes Windows Error Reporting data                                 |
+| GPU Shader Cache      | Clears D3D and NVIDIA cache (DXCache / GLCache)                      |
+| Defender History      | Removes Windows Defender scan history                                |
+| WinSxS                | Compresses the component store via DISM (requires 10 GB free)        |
+| DISM                  | Repairs the Windows image with `RestoreHealth`                       |
+| SFC                   | Verifies and repairs system files with `sfc /scannow`                |
 
-### Debloat
+### Page 2 — Debloat
 
-| Module                       | What it does                                                              |
-|------------------------------|---------------------------------------------------------------------------|
-| Disable Telemetry            | Sets telemetry registry keys to 0 for both `HKLM` and `HKCU`             |
-| Disable Suggestions          | Turns off tips, tricks, and suggested content in the Start menu           |
-| Disable Lock Screen Tips     | Removes rotating tips and ads from the Windows lock screen                |
-| Disable Edge Ads             | Disables Edge's newsfeed, sidebar recommendations, and personalization    |
-| Disable Delivery Optimization| Disables the `DoSvc` service and sets `DODownloadMode` to 0               |
-| Remove Bloatware Apps        | Uninstalls pre-installed UWP apps for all users and removes provisioning  |
+| Module                       | Description                                              |
+|------------------------------|----------------------------------------------------------|
+| Disable Telemetry            | Registry keys to stop telemetry and ad tracking          |
+| Disable Suggestions          | Turns off tips and suggested content in Start / Settings |
+| Disable Lock Screen Tips     | Removes Windows Spotlight ads on the lock screen         |
+| Disable Edge Ads             | Disables Edge news feed and personalization reporting    |
+| Disable Delivery Opt. Service| Permanently disables the DoSvc service                   |
+| Remove Bloatware Apps        | Removes 23 pre-installed Microsoft apps                  |
 
-Default bloatware list: Bing News, Bing Weather, Bing Finance, Bing Sports, Get Help, Get Started, Solitaire Collection, Office Hub, People, Skype, To Do, Feedback Hub, Maps, Groove Music, Movies & TV, Your Phone, Xbox apps, Clipchamp, Teams (consumer), Mixed Reality Portal.
+### Page 3 — Tools
 
-> Apps removed with this module can be reinstalled from the Microsoft Store.
-
-### Tools
-
-| Module             | What it does                                                              |
-|--------------------|---------------------------------------------------------------------------|
-| Hardware Snapshot  | Saves CPU, RAM, and free disk space info to a `.json` file               |
-| Driver Inventory   | Exports the list of installed drivers to a `.txt` file                   |
-| Scheduled Task     | Registers a weekly Task Scheduler entry (Sundays at 3:00 AM, silent)     |
+| Module               | Description                                                          |
+|----------------------|----------------------------------------------------------------------|
+| Hardware Snapshot    | Saves CPU, RAM, and free space to a `.json` file                     |
+| Driver Inventory     | Exports installed drivers to a `.txt` file                           |
+| Scheduled Task       | Registers a weekly silent run every Sunday at 3:00 AM               |
+| Restore Point        | Creates a system restore point before running                        |
+| Boost Mode           | High Performance plan + raised GPU scheduling priority               |
+| Restore Power Plan   | Reverts to Balanced plan                                             |
+| Repair Tools         | Re-registers Store apps, resets Store cache, rebuilds icon cache     |
+| Startup Manager      | View and disable registry-based startup entries                      |
 
 ---
 
-## Output files
+## Generated paths
 
 ```text
 APMS/
 ├── Logs/
-│   ├── APMS_YYYYMMDD_HHmmss.log          ← Structured execution log
-│   ├── Transcript_YYYYMMDD_HHmmss.log    ← Full console transcript
-│   └── drivers_YYYYMMDD_HHmmss.txt       ← Driver inventory
-└── Reports/
-    ├── Report_YYYYMMDD_HHmmss.html       ← HTML report (space freed, module results)
-    └── Telemetry_YYYYMMDD_HHmmss.json    ← Hardware snapshot
+│   ├── APMS_YYYYMMDD_HHmmss.log         ← Execution log
+│   ├── Transcript_YYYYMMDD_HHmmss.log   ← Console transcript
+│   └── drivers_YYYYMMDD_HHmmss.txt      ← Driver inventory
+├── Reports/
+│   ├── Report_YYYYMMDD_HHmmss.html      ← HTML report
+│   └── Telemetry_YYYYMMDD_HHmmss.json   ← Hardware snapshot
+└── settings.json                        ← Persisted preferences
 ```
 
 Logs and reports older than 30 days are deleted automatically on each run.
 
 ---
 
+## Scheduled task
+
+Enable it from the GUI (Page 3 > Automation) or register it manually:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "APMS.ps1"
+# Enable "Register weekly scheduled task" on Page 3 and click Run
+```
+
+To remove it:
+
+```powershell
+Unregister-ScheduledTask -TaskName "APMS" -Confirm:$false
+```
+
+---
+
 ## Security
 
-- Creates a **system restore point** before doing anything (skippable with `-SkipRestorePoint`).
+- Creates a **system restore point** before running (toggle in Page 3, persists across sessions).
 - Never touches protected paths: `System32`, `WinSxS`, `Program Files`.
 - Skips files locked by the system (`.etl`, `.blf`) and symbolic links.
-- DISM and WinSxS modules require at least **10 GB of free space** before running.
+- DISM and WinSxS require at least **10 GB of free space** before running.
 - Runs at **BelowNormal** process priority to avoid interfering with other applications.
 
 ---
@@ -147,19 +171,59 @@ Logs and reports older than 30 days are deleted automatically on each run.
 
 ```text
 Clean/
-├── APMS.ps1              ← Main script (cleanup, debloat, GUI)
-├── Launch_APMS.bat       ← Interactive GUI launcher
+├── APMS.ps1              ← Main script (GUI + all modules)
+├── Launch_APMS.bat       ← GUI launcher
 ├── Launch_APMS.vbs       ← Silent background launcher
 ├── CreateShortcut.ps1    ← Creates a desktop shortcut
+├── APMS.lnk              ← Pre-configured shortcut
+├── README.md
+├── LICENSE.md
+├── .gitignore
 └── APMS/
     ├── Logs/
-    └── Reports/
+    ├── Reports/
+    └── settings.json
 ```
+
+---
+
+## Code sample
+
+The async execution engine runs all selected modules on a background `Runspace` and reports progress to the UI thread via `Dispatcher.Invoke`:
+
+```powershell
+$runspace = [runspacefactory]::CreateRunspace()
+$runspace.ApartmentState = "STA"
+$runspace.Open()
+
+$ps = [powershell]::Create()
+$ps.Runspace = $runspace
+
+[void]$ps.AddScript({
+    foreach ($mod in $modulesCopy) {
+        $dispatcher.Invoke([action]{
+            $prgMain.Value      = $pct
+            $txtCurrentMod.Text = $mod.Name
+        })
+        try { & $mod.Script } catch { $status = "ERROR" }
+    }
+})
+
+[void]$ps.BeginInvoke()
+```
+
+---
+
+## Attributions
+
+Debloat approach inspired by [Win11Debloat by Raphire](https://github.com/Raphire/Win11Debloat). Registry keys and implementation are original. WinToys-inspired modules (Boost Mode, Repair Tools, Startup Manager) are original implementations.
 
 ---
 
 ## License
 
-This project is licensed under the **MIT License** — free to use, copy, modify, and distribute as long as the original copyright notice is included.
+This project is licensed under the **MIT License**.
+
+You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software, as long as the original copyright notice is included.
 
 **Author:** <mwframework.contact@gmail.com>
