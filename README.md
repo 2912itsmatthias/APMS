@@ -2,9 +2,9 @@
 
 ## Version 1.3.0
 
-[![Download](https://img.shields.io/github/v/release/ItsMattsTheWolf/APMS?label=Download&style=for-the-badge&logo=github)](https://github.com/ItsMattsTheWolf/APMS/releases/latest/download/Clean.zip)
+[![Download](https://img.shields.io/github/v/release/2912itsmatthias/APMS?label=Download&style=for-the-badge&logo=github)](https://github.com/2912itsmatthias/APMS/releases/latest/download/Clean.zip)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](Licence.md)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-informational?style=for-the-badge&logo=windows)](https://github.com/ItsMattsTheWolf/APMS)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-informational?style=for-the-badge&logo=windows)](https://github.com/2912itsmatthias/APMS)
 
 A Windows cleanup, debloat and maintenance tool with a native dark-mode GUI. Select exactly what you want to clean or tweak, run it, and get a full HTML report — no installation required.
 
