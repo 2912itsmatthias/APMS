@@ -9,15 +9,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install validation modules
+      - name: Install missing validation modules
         shell: pwsh
         run: |
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -RequiredVersion 3.4.0 -Scope CurrentUser -Force
-          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          }
       - name: Run Pester tests
         shell: pwsh
-        run: Invoke-Pester -Path .\tests\APMS.Core.Tests.ps1
+        run: |
+          $pester = Get-Module -ListAvailable Pester |
+            Where-Object { $_.Version -ge [version]'5.0.0' } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+          if ($null -eq $pester) {
+            Install-Module Pester -MinimumVersion 5.0.0 -Scope CurrentUser -Force
+            $pester = Get-Module -ListAvailable Pester |
+              Where-Object { $_.Version -ge [version]'5.0.0' } |
+              Sort-Object Version -Descending |
+              Select-Object -First 1
+          }
+          if ($null -eq $pester) {
+            throw 'Unable to install Pester 5 or later.'
+          }
+          Import-Module Pester -RequiredVersion $pester.Version -Force
+          Invoke-Pester -Path .\tests\APMS.Core.Tests.ps1 -CI
       - name: Analyze PowerShell source
         shell: pwsh
         run: |
