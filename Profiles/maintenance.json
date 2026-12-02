@@ -1,0 +1,33 @@
+{
+  "SchemaVersion": 1,
+  "Name": "Maintenance",
+  "Selections": {
+    "RestorePoint": true,
+    "Temp": true,
+    "DNS": true,
+    "Recycle": true,
+    "Prefetch": true,
+    "MemDumps": true,
+    "Browser": true,
+    "WinUpdate": true,
+    "DelivOpt": true,
+    "WER": true,
+    "GPU": true,
+    "Defender": true,
+    "WinSxS": false,
+    "DISM": false,
+    "SFC": false,
+    "Telemetry": false,
+    "Suggestions": false,
+    "Lockscreen": false,
+    "EdgeAds": false,
+    "DoSvc": false,
+    "Bloat": false,
+    "HwSnap": true,
+    "Drivers": true,
+    "Task": false,
+    "BoostEnable": false,
+    "BoostDisable": false,
+    "Repair": false
+  }
+}

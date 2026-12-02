@@ -1,6 +1,7 @@
 # APMS runtime output
 APMS/Logs/
 APMS/Reports/
+APMS/Backups/
 
 # Windows shortcuts
 *.lnk

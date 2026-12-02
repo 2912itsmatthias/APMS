@@ -1,0 +1,13 @@
+{
+  "SchemaVersion": 1,
+  "Name": "Safe",
+  "Selections": {
+    "RestorePoint": true,
+    "Temp": true,
+    "DNS": true,
+    "Recycle": true,
+    "Browser": true,
+    "WinUpdate": true,
+    "HwSnap": true
+  }
+}

@@ -1,13 +1,14 @@
 <# =====================================================================
  APMS
  Advanced Performance Management Suite
- Version: <1.2.9>
+ Version: 1.3.0
 
  Debloat approach inspired by:
    Win11Debloat by Raphire (https://github.com/Raphire/Win11Debloat)
  WinToys-inspired modules (Boost, Repair, Startup) are original.
  ===================================================================== #>
 
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "High")]
 param(
     [switch]$Silent,
     [switch]$SkipRestorePoint,
@@ -18,7 +19,10 @@ param(
     [switch]$DISM,
     [switch]$SFC,
     [switch]$Telemetry,
-    [switch]$Debloat
+    [switch]$Debloat,
+    [string]$Profile,
+    [switch]$Rollback,
+    [switch]$ExportDiagnostics
 )
 
 Set-StrictMode -Version Latest
@@ -31,8 +35,23 @@ $currentIdentity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
 
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $forwardedArguments = @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", "`"$PSCommandPath`""
+    )
+    foreach ($argumentName in $PSBoundParameters.Keys) {
+        $argumentValue = $PSBoundParameters[$argumentName]
+        if ($argumentValue -is [System.Management.Automation.SwitchParameter]) {
+            if ($argumentValue.IsPresent) { $forwardedArguments += "-$argumentName" }
+        } else {
+            $forwardedArguments += @("-$argumentName", "`"$argumentValue`"")
+        }
+    }
+
     Start-Process powershell.exe -Verb RunAs `
-        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        -ArgumentList ($forwardedArguments -join " ") `
+        -Wait
     exit
 }
 
@@ -47,18 +66,31 @@ $Date                  = Get-Date -Format "yyyyMMdd_HHmmss"
 $RootPath    = Join-Path $PSScriptRoot "APMS"
 $LogsPath    = Join-Path $RootPath "Logs"
 $ReportsPath = Join-Path $RootPath "Reports"
+$BackupsPath = Join-Path $RootPath "Backups"
+$ProfilesPath = Join-Path $PSScriptRoot "Profiles"
+$CoreModulePath = Join-Path $PSScriptRoot "APMS.Core.psm1"
 
-@($RootPath, $LogsPath, $ReportsPath) | ForEach-Object {
+@($RootPath, $LogsPath, $ReportsPath, $BackupsPath) | ForEach-Object {
     if (!(Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
 }
+
+if (!(Test-Path -LiteralPath $CoreModulePath -PathType Leaf)) {
+    throw "Required core module is missing: $CoreModulePath"
+}
+Import-Module $CoreModulePath -Force -ErrorAction Stop
 
 $TranscriptFile = Join-Path $LogsPath    "Transcript_$Date.log"
 $LogFile        = Join-Path $LogsPath    "APMS_$Date.log"
 $ReportFile     = Join-Path $ReportsPath "Report_$Date.html"
+$JsonReportFile = Join-Path $ReportsPath "Report_$Date.json"
+$ChangeManifestFile = Join-Path $BackupsPath "Changes_$Date.jsonl"
 $RestoreName    = "APMS_$Date"
 
 $Global:TotalFreedBytes = 0
 $Global:ModuleResults   = [System.Collections.Generic.List[PSCustomObject]]::new()
+$Global:APMSPreview     = [bool]$WhatIfPreference
+$Global:APMSScriptPath  = $PSCommandPath
+$Global:ChangeManifestFile = $ChangeManifestFile
 $Global:ExcludedPaths   = @(
     "C:\Windows\System32",
     "C:\Windows\WinSxS",
@@ -72,15 +104,18 @@ $SettingsFile = Join-Path $RootPath "settings.json"
 function Read-Settings {
     if (Test-Path $SettingsFile) {
         try { return Get-Content $SettingsFile -Raw | ConvertFrom-Json }
-        catch {}
+        catch { Write-Warning "Unable to read settings file '$SettingsFile': $_" }
     }
     return [PSCustomObject]@{ RestorePoint = $true; Language = "en" }
 }
 
 function Save-Settings {
     param($Settings)
-    try { $Settings | ConvertTo-Json | Set-Content $SettingsFile -Encoding UTF8 }
-    catch {}
+    try { $Settings | ConvertTo-Json | Set-Content $SettingsFile -Encoding UTF8 -ErrorAction Stop }
+    catch {
+        Write-Warning "Unable to save settings file '$SettingsFile': $_"
+        throw
+    }
 }
 
 $Global:Settings = Read-Settings
@@ -109,6 +144,16 @@ $Strings = @{
         SelectAll      = "Select All"
         ClearSel       = "Clear Selection"
         SafeDef        = "Safe Defaults"
+        ProfileLabel   = "Profile"
+        LoadProfile    = "Load Profile"
+        PreviewOnly    = "Preview only (no changes)"
+        RollbackChanges= "Restore Last Changes"
+        CancelRun      = "Stop after current module"
+        ExportDiagnostics = "Export Diagnostics"
+        ConfirmDebloat = "App removal cannot be automatically undone. Continue?"
+        NoModules      = "Select at least one module to run."
+        PreviewResult  = "Preview complete"
+        Cancelled      = "Stopped after the current module"
         Back           = "Back"
         Next           = "Next"
         Run            = "Run"
@@ -179,6 +224,16 @@ $Strings = @{
         SelectAll      = "Seleccionar todo"
         ClearSel       = "Limpiar seleccion"
         SafeDef        = "Valores seguros"
+        ProfileLabel   = "Perfil"
+        LoadProfile    = "Cargar perfil"
+        PreviewOnly    = "Solo vista previa (sin cambios)"
+        RollbackChanges= "Revertir ultimos cambios"
+        CancelRun      = "Detener despues del modulo actual"
+        ExportDiagnostics = "Exportar diagnostico"
+        ConfirmDebloat = "La eliminacion de aplicaciones no se puede revertir automaticamente. Continuar?"
+        NoModules      = "Selecciona al menos un modulo."
+        PreviewResult  = "Vista previa completada"
+        Cancelled      = "Detenido despues del modulo actual"
         Back           = "Atras"
         Next           = "Siguiente"
         Run            = "Ejecutar"
@@ -266,6 +321,244 @@ function Write-Log {
     } catch { Write-Host "Logging failure: $_" }
 }
 
+function Add-APMSChangeRecord {
+    param([Parameter(Mandatory)][hashtable]$Record)
+
+    if ($WhatIfPreference -or $Global:APMSPreview) { return }
+    $line = $Record | ConvertTo-Json -Compress -Depth 8
+    [System.IO.File]::AppendAllText(
+        $Global:ChangeManifestFile,
+        $line + [Environment]::NewLine
+    )
+}
+
+function Set-APMSRegistryValue {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)]$Value,
+        [ValidateSet("String", "ExpandString", "Binary", "DWord", "MultiString", "QWord")]
+        [string]$Type = "DWord"
+    )
+
+    if ($WhatIfPreference -or $Global:APMSPreview) {
+        Write-Log "What if: set registry value $Path\$Name to $Value"
+        return
+    }
+
+    $keyExisted = Test-Path -LiteralPath $Path
+    $valueExisted = $false
+    $previousValue = $null
+    $previousType = $null
+    if ($keyExisted) {
+        $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $valueExisted = $key.GetValueNames() -contains $Name
+        if ($valueExisted) {
+            $previousType = $key.GetValueKind($Name).ToString()
+            $previousValue = $key.GetValue(
+                $Name,
+                $null,
+                [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+            )
+        }
+    }
+
+    Add-APMSChangeRecord @{
+        Kind = "RegistryValue"
+        Path = $Path
+        Name = $Name
+        KeyExisted = $keyExisted
+        ValueExisted = $valueExisted
+        Value = $previousValue
+        ValueType = $previousType
+    }
+
+    if (!$keyExisted) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value `
+        -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+}
+
+function Set-APMSServiceStartup {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet("Automatic", "Manual", "Disabled")]
+        [string]$StartupType
+    )
+
+    if ($WhatIfPreference -or $Global:APMSPreview) {
+        Write-Log "What if: set service $Name startup type to $StartupType"
+        return
+    }
+
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+    if ($null -eq $service) { throw "Service not found: $Name" }
+    Add-APMSChangeRecord @{
+        Kind = "Service"
+        Name = $Name
+        StartupType = $service.StartMode
+        State = $service.State
+    }
+    Set-Service -Name $Name -StartupType $StartupType -ErrorAction Stop
+}
+
+function Restore-APMSChanges {
+    param([string]$ManifestPath)
+
+    if ($WhatIfPreference -or $Global:APMSPreview) {
+        Write-Log "What if: restore previous APMS registry and service changes"
+        return [PSCustomObject]@{ Restored = 0; IrreversiblePackages = @(); Manifest = $ManifestPath }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
+        $manifest = Get-ChildItem -LiteralPath $BackupsPath -Filter "Changes_*.jsonl" -File |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($null -eq $manifest) { throw "No APMS change manifest was found." }
+        $ManifestPath = $manifest.FullName
+    }
+    if (!(Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "Change manifest not found: $ManifestPath"
+    }
+
+    $records = @(Get-Content -LiteralPath $ManifestPath -ErrorAction Stop |
+        Where-Object { ![string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+    $restored = 0
+    $irreversible = [System.Collections.Generic.List[string]]::new()
+
+    for ($index = $records.Count - 1; $index -ge 0; $index--) {
+        $record = $records[$index]
+        switch ($record.Kind) {
+            "RegistryValue" {
+                if ($record.ValueExisted) {
+                    if (!(Test-Path -LiteralPath $record.Path)) {
+                        New-Item -Path $record.Path -Force -ErrorAction Stop | Out-Null
+                    }
+                    $value = $record.Value
+                    if ($record.ValueType -eq "Binary") { $value = [byte[]]$value }
+                    if ($record.ValueType -eq "MultiString") { $value = [string[]]$value }
+                    New-ItemProperty -LiteralPath $record.Path -Name $record.Name -Value $value `
+                        -PropertyType $record.ValueType -Force -ErrorAction Stop | Out-Null
+                } elseif (Test-Path -LiteralPath $record.Path) {
+                    Remove-ItemProperty -LiteralPath $record.Path -Name $record.Name `
+                        -ErrorAction SilentlyContinue
+                    if (!$record.KeyExisted) {
+                        $key = Get-Item -LiteralPath $record.Path -ErrorAction SilentlyContinue
+                        if (
+                            $null -ne $key -and
+                            $key.GetValueNames().Count -eq 0 -and
+                            $key.GetSubKeyNames().Count -eq 0
+                        ) {
+                            Remove-Item -LiteralPath $record.Path -Force -ErrorAction Stop
+                        }
+                    }
+                }
+                $restored++
+            }
+            "Service" {
+                $startupType = switch ($record.StartupType) {
+                    "Auto" { "Automatic" }
+                    "Manual" { "Manual" }
+                    "Disabled" { "Disabled" }
+                    default { throw "Unknown startup type '$($record.StartupType)' for service $($record.Name)." }
+                }
+                Set-Service -Name $record.Name -StartupType $startupType -ErrorAction Stop
+                if ($record.State -eq "Running") {
+                    Start-Service -Name $record.Name -ErrorAction Stop
+                } elseif ($record.State -eq "Stopped") {
+                    Stop-Service -Name $record.Name -Force -ErrorAction Stop
+                }
+                $restored++
+            }
+            "IrreversiblePackage" {
+                $irreversible.Add([string]$record.Package)
+            }
+            default {
+                throw "Unsupported change record kind '$($record.Kind)' in $ManifestPath."
+            }
+        }
+    }
+
+    Write-Log "Restored $restored change(s) from $ManifestPath"
+    if ($irreversible.Count -gt 0) {
+        Write-Log ("App packages removed by APMS cannot be automatically restored: " +
+            ($irreversible -join ", ")) "WARN"
+    }
+    $restoredManifestPath = "$ManifestPath.restored"
+    Rename-Item -LiteralPath $ManifestPath `
+        -NewName ([System.IO.Path]::GetFileName($restoredManifestPath)) `
+        -ErrorAction Stop
+    return [PSCustomObject]@{
+        Restored = $restored
+        IrreversiblePackages = @($irreversible)
+        Manifest = $restoredManifestPath
+    }
+}
+
+function Export-JSONReport {
+    $summary = Get-APMSResultSummary -Results @($Global:ModuleResults)
+    [ordered]@{
+        AppVersion = "1.3.0"
+        GeneratedAt = (Get-Date).ToString("o")
+        DurationSeconds = [math]::Round(((Get-Date) - $ScriptStart).TotalSeconds, 2)
+        TotalFreedBytes = [Int64]$Global:TotalFreedBytes
+        Summary = $summary
+        Modules = @($Global:ModuleResults)
+    } | ConvertTo-Json -Depth 8 |
+        Set-Content -LiteralPath $JsonReportFile -Encoding UTF8
+}
+
+function Export-APMSDiagnostics {
+    if ($WhatIfPreference) {
+        Write-Log "What if: export a local diagnostics archive"
+        return $null
+    }
+
+    $archivePath = Join-Path $ReportsPath "Diagnostics_$Date.zip"
+    $stagingPath = Join-Path $RootPath "DiagnosticsStaging_$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $stagingPath -Force -ErrorAction Stop | Out-Null
+    try {
+        $logsDestination = Join-Path $stagingPath "Logs"
+        $reportsDestination = Join-Path $stagingPath "Reports"
+        New-Item -ItemType Directory -Path $logsDestination, $reportsDestination -Force -ErrorAction Stop | Out-Null
+
+        foreach ($source in @($LogFile, $TranscriptFile)) {
+            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                Copy-Item -LiteralPath $source -Destination $logsDestination -ErrorAction Stop
+            }
+        }
+        $latestHtmlReport = Get-ChildItem -LiteralPath $ReportsPath -Filter "Report_*.html" -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $latestJsonReport = Get-ChildItem -LiteralPath $ReportsPath -Filter "Report_*.json" -File |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $reportSources = @($ReportFile, $JsonReportFile)
+        if ($null -ne $latestHtmlReport) { $reportSources += $latestHtmlReport.FullName }
+        if ($null -ne $latestJsonReport) { $reportSources += $latestJsonReport.FullName }
+        foreach ($source in @($reportSources | Select-Object -Unique)) {
+            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                Copy-Item -LiteralPath $source -Destination $reportsDestination -ErrorAction Stop
+            }
+        }
+        $diagnostics = [PSCustomObject]@{
+            AppVersion = "1.3.0"
+            PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+            WindowsVersion = [Environment]::OSVersion.Version.ToString()
+            CreatedAt = (Get-Date).ToString("o")
+        }
+        $diagnostics | ConvertTo-Json |
+            Set-Content -LiteralPath (Join-Path $stagingPath "Environment.json") -Encoding UTF8
+
+        if (Test-Path -LiteralPath $archivePath) {
+            Remove-Item -LiteralPath $archivePath -Force -ErrorAction Stop
+        }
+        Compress-Archive -Path (Join-Path $stagingPath "*") -DestinationPath $archivePath -Force -ErrorAction Stop
+        Write-Log "Diagnostics archive created: $archivePath"
+        return $archivePath
+    } finally {
+        Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction Stop
+    }
+}
+
 function Convert-Bytes {
     param([Int64]$Bytes)
     switch ($Bytes) {
@@ -287,7 +580,10 @@ function Stop-ServiceSafe {
             Stop-Service -Name $Name -Force -ErrorAction Stop
             $svc.WaitForStatus("Stopped", "00:00:10")
         }
-    } catch { Write-Log "Unable to stop service: $Name | $_" "ERROR" }
+    } catch {
+        Write-Log "Unable to stop service: $Name | $_" "ERROR"
+        throw
+    }
 }
 
 function Start-ServiceSafe {
@@ -300,7 +596,10 @@ function Start-ServiceSafe {
             Start-Service -Name $Name -ErrorAction Stop
             $svc.WaitForStatus("Running", "00:00:10")
         }
-    } catch { Write-Log "Unable to start service: $Name | $_" "ERROR" }
+    } catch {
+        Write-Log "Unable to start service: $Name | $_" "ERROR"
+        throw
+    }
 }
 
 function Test-FreeSpace {
@@ -309,24 +608,67 @@ function Test-FreeSpace {
         $freeGB = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
         if ($freeGB -lt $MinimumGB) { Write-Log "Low free space: $freeGB GB" "WARN"; return $false }
         return $true
-    } catch { Write-Log "Free space check failed" "ERROR"; return $false }
+    } catch {
+        Write-Log "Free space check failed: $_" "ERROR"
+        throw
+    }
 }
 
 # Thread-safe progress reporting for async execution
 $Global:ProgressQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 
 function Invoke-ModuleSafe {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "Medium")]
     param([string]$Name, [scriptblock]$Script)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    if (!$PSCmdlet.ShouldProcess($Name, "Run APMS module")) {
+        $sw.Stop()
+        $status = if ($WhatIfPreference) { "PREVIEW" } else { "CANCELLED" }
+        $Global:ModuleResults.Add([PSCustomObject]@{
+            Module = $Name
+            Status = $status
+            Error = $null
+            Elapsed = $sw.Elapsed
+            ElapsedStr = "$($sw.Elapsed.TotalSeconds.ToString('N1'))s"
+            StatusColor = if ($status -eq "PREVIEW") { "#D7A600" } else { "#777777" }
+        })
+        Write-Log "$status`: $Name"
+        return
+    }
+
     try {
         Write-Log "Executing module: $Name"
         $Global:ProgressQueue.Enqueue("START:$Name")
-        & $Script
+        $moduleOutput = @(& $Script)
+        $skipResult = $moduleOutput |
+            Where-Object {
+                $statusProperty = $_.PSObject.Properties["APMSStatus"]
+                $null -ne $statusProperty -and $statusProperty.Value -eq "SKIPPED"
+            } |
+            Select-Object -First 1
+        if ($null -ne $skipResult) {
+            $sw.Stop()
+            $Global:ModuleResults.Add([PSCustomObject]@{
+                Module = $Name
+                Status = "SKIPPED"
+                Error = [string]$skipResult.Reason
+                Elapsed = $sw.Elapsed
+                ElapsedStr = "$($sw.Elapsed.TotalSeconds.ToString('N1'))s"
+                StatusColor = "#777777"
+            })
+            $Global:ProgressQueue.Enqueue("SKIPPED:$Name")
+            Write-Log "Skipped module: $Name | $($skipResult.Reason)" "WARN"
+            return
+        }
         $sw.Stop()
         $Global:ModuleResults.Add([PSCustomObject]@{
             Module  = $Name
             Status  = "OK"
+            Error   = $null
             Elapsed = $sw.Elapsed
+            ElapsedStr = "$($sw.Elapsed.TotalSeconds.ToString('N1'))s"
+            StatusColor = "#4CAF50"
         })
         $Global:ProgressQueue.Enqueue("OK:$Name")
         Write-Log "Module completed: $Name ($($sw.Elapsed.TotalSeconds.ToString('N1'))s)"
@@ -335,7 +677,10 @@ function Invoke-ModuleSafe {
         $Global:ModuleResults.Add([PSCustomObject]@{
             Module  = $Name
             Status  = "ERROR"
+            Error   = $_.Exception.Message
             Elapsed = $sw.Elapsed
+            ElapsedStr = "$($sw.Elapsed.TotalSeconds.ToString('N1'))s"
+            StatusColor = "#F44336"
         })
         $Global:ProgressQueue.Enqueue("ERROR:$Name")
         Write-Log "Module failed: $Name | $_" "ERROR"
@@ -355,7 +700,10 @@ function New-RestorePoint {
         Enable-ComputerRestore -Drive "C:\" | Out-Null
         Checkpoint-Computer -Description $RestoreName -RestorePointType "MODIFY_SETTINGS"
         Write-Log "Restore point created"
-    } catch { Write-Log "Restore point creation failed: $_" "WARN" }
+    } catch {
+        Write-Log "Restore point creation failed: $_" "ERROR"
+        throw
+    }
 }
 
 # =====================================================================
@@ -365,26 +713,30 @@ function New-RestorePoint {
 function Remove-FolderContent {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
-    foreach ($excl in $Global:ExcludedPaths) {
-        if ($Path.StartsWith($excl, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Write-Log "Blocked protected path: $Path" "WARN"; return
-        }
+    if (Test-APMSProtectedPath -Path $Path -ExcludedPaths $Global:ExcludedPaths) {
+        Write-Log "Blocked protected path: $Path" "WARN"
+        return
     }
     if (!(Test-Path $Path)) { Write-Log "Path not found: $Path" "WARN"; return }
     try {
         $items = Get-ChildItem -Path $Path -Force -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 }
-        $size = ($items | Measure-Object -Property Length -Sum).Sum
-        if ($null -eq $size) { $size = 0 }
+            Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 } |
+            Sort-Object -Property @{ Expression = { $_.FullName.Length }; Descending = $true }
+        $removedSize = [Int64]0
         foreach ($item in $items) {
             try {
                 if ($item.Extension -in @(".etl", ".blf")) { continue }
-                Remove-Item -LiteralPath $item.FullName -Force -Recurse -ErrorAction SilentlyContinue
+                $itemSize = if ($item.PSIsContainer) { 0 } else { [Int64]$item.Length }
+                Remove-Item -LiteralPath $item.FullName -Force -Recurse -ErrorAction Stop
+                $removedSize += $itemSize
             } catch { Write-Log "Skipped locked file: $($item.FullName)" "WARN" }
         }
-        $Global:TotalFreedBytes += $size
-        Write-Log "Cleaned: $Path | Freed: $(Convert-Bytes $size)"
-    } catch { Write-Log "Cleanup failed: $Path | $_" "ERROR" }
+        $Global:TotalFreedBytes += $removedSize
+        Write-Log "Cleaned: $Path | Freed: $(Convert-Bytes $removedSize)"
+    } catch {
+        Write-Log "Cleanup failed: $Path | $_" "ERROR"
+        throw
+    }
 }
 
 # =====================================================================
@@ -408,19 +760,31 @@ function Clear-TempFiles {
 
 function Clear-DNS {
     Write-Log "Flushing DNS cache"
-    ipconfig /flushdns | Out-Null
+    & ipconfig.exe /flushdns | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "DNS flush failed with exit code $LASTEXITCODE." }
 }
 
 function Clear-Recycle {
     Write-Log "Emptying recycle bin"
-    Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+    Clear-RecycleBin -Force -ErrorAction Stop
 }
 
 function Clear-WindowsUpdateCache {
     Write-Log "Cleaning Windows Update cache"
-    Stop-ServiceSafe "wuauserv"; Stop-ServiceSafe "bits"
-    Remove-FolderContent "C:\Windows\SoftwareDistribution\Download"
-    Start-ServiceSafe "wuauserv"; Start-ServiceSafe "bits"
+    $serviceStates = @{}
+    foreach ($name in @("wuauserv", "bits")) {
+        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($null -ne $service) { $serviceStates[$name] = $service.Status }
+    }
+    try {
+        Stop-ServiceSafe "wuauserv"
+        Stop-ServiceSafe "bits"
+        Remove-FolderContent "C:\Windows\SoftwareDistribution\Download"
+    } finally {
+        foreach ($name in @("wuauserv", "bits")) {
+            if ($serviceStates[$name] -eq "Running") { Start-ServiceSafe $name }
+        }
+    }
 }
 
 function Clear-WER {
@@ -471,25 +835,40 @@ function Clear-Prefetch {
 }
 
 function Optimize-WinSxS {
-    if (!(Test-FreeSpace 10)) { Write-Log "Skipping WinSxS: low space" "WARN"; return }
+    if (!(Test-FreeSpace 10)) {
+        return [PSCustomObject]@{
+            APMSStatus = "SKIPPED"
+            Reason = "Requires at least 10 GB of free space."
+        }
+    }
     Write-Log "Optimizing WinSxS"
-    DISM /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+    & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+    if ($LASTEXITCODE -ne 0) { throw "DISM WinSxS cleanup failed with exit code $LASTEXITCODE." }
 }
 
 function Invoke-DISMScan {
-    if (!(Test-FreeSpace 10)) { Write-Log "Skipping DISM: low space" "WARN"; return }
+    if (!(Test-FreeSpace 10)) {
+        return [PSCustomObject]@{
+            APMSStatus = "SKIPPED"
+            Reason = "Requires at least 10 GB of free space."
+        }
+    }
     Write-Log "Running DISM"
-    DISM /Online /Cleanup-Image /RestoreHealth /StartComponentCleanup /Quiet /NoRestart
+    & dism.exe /Online /Cleanup-Image /RestoreHealth /StartComponentCleanup /NoRestart
+    if ($LASTEXITCODE -ne 0) { throw "DISM repair failed with exit code $LASTEXITCODE." }
 }
 
 function Invoke-SFCScan {
     Write-Log "Running SFC"
-    sfc /scannow
+    & sfc.exe /scannow
+    if ($LASTEXITCODE -ne 0) { throw "SFC scan failed with exit code $LASTEXITCODE." }
 }
 
 function Export-DriverInventory {
     Write-Log "Exporting driver inventory"
-    pnputil /enum-drivers > (Join-Path $LogsPath "drivers_$Date.txt")
+    & pnputil.exe /enum-drivers 2>&1 |
+        Set-Content -LiteralPath (Join-Path $LogsPath "drivers_$Date.txt") -Encoding UTF8
+    if ($LASTEXITCODE -ne 0) { throw "Driver inventory export failed with exit code $LASTEXITCODE." }
 }
 
 function Get-SystemTelemetry {
@@ -504,7 +883,7 @@ function Get-SystemTelemetry {
 function Install-ScheduledTask {
     Write-Log "Installing scheduled task"
     $action  = New-ScheduledTaskAction -Execute "powershell.exe" `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Silent -Full"
+        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Global:APMSScriptPath`" -Silent -Full"
     $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 3am
     Register-ScheduledTask -TaskName "APMS" -Action $action -Trigger $trigger -RunLevel Highest -Force
 }
@@ -530,8 +909,9 @@ function Disable-Telemetry {
         "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo" = @{ "Enabled"=0 }
     }
     foreach ($p in $keys.Keys) {
-        if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-        foreach ($n in $keys[$p].Keys) { Set-ItemProperty -Path $p -Name $n -Value $keys[$p][$n] -Type DWord -Force }
+        foreach ($n in $keys[$p].Keys) {
+            Set-APMSRegistryValue -Path $p -Name $n -Value $keys[$p][$n] -Type DWord
+        }
     }
     Write-Log "Telemetry disabled"
 }
@@ -549,8 +929,9 @@ function Disable-Suggestions {
         }
     }
     foreach ($p in $keys.Keys) {
-        if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-        foreach ($n in $keys[$p].Keys) { Set-ItemProperty -Path $p -Name $n -Value $keys[$p][$n] -Type DWord -Force }
+        foreach ($n in $keys[$p].Keys) {
+            Set-APMSRegistryValue -Path $p -Name $n -Value $keys[$p][$n] -Type DWord
+        }
     }
     Write-Log "Suggestions disabled"
 }
@@ -558,9 +939,8 @@ function Disable-Suggestions {
 function Disable-LockscreenTips {
     Write-Log "Disabling lock screen tips"
     $p = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-    if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-    Set-ItemProperty -Path $p -Name "RotatingLockScreenOverlayEnabled" -Value 0 -Type DWord -Force
-    Set-ItemProperty -Path $p -Name "SubscribedContent-338387Enabled"  -Value 0 -Type DWord -Force
+    Set-APMSRegistryValue -Path $p -Name "RotatingLockScreenOverlayEnabled" -Value 0 -Type DWord
+    Set-APMSRegistryValue -Path $p -Name "SubscribedContent-338387Enabled" -Value 0 -Type DWord
     Write-Log "Lock screen tips disabled"
 }
 
@@ -573,8 +953,9 @@ function Disable-EdgeAds {
         "HKCU:\SOFTWARE\Policies\Microsoft\Edge" = @{ "PersonalizationReportingEnabled"=0 }
     }
     foreach ($p in $keys.Keys) {
-        if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-        foreach ($n in $keys[$p].Keys) { Set-ItemProperty -Path $p -Name $n -Value $keys[$p][$n] -Type DWord -Force }
+        foreach ($n in $keys[$p].Keys) {
+            Set-APMSRegistryValue -Path $p -Name $n -Value $keys[$p][$n] -Type DWord
+        }
     }
     Write-Log "Edge ads disabled"
 }
@@ -582,10 +963,9 @@ function Disable-EdgeAds {
 function Disable-DeliveryOptimization {
     Write-Log "Disabling Delivery Optimization service"
     $p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
-    if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-    Set-ItemProperty -Path $p -Name "DODownloadMode" -Value 0 -Type DWord -Force
+    Set-APMSRegistryValue -Path $p -Name "DODownloadMode" -Value 0 -Type DWord
+    Set-APMSServiceStartup -Name "DoSvc" -StartupType Disabled
     Stop-ServiceSafe "DoSvc"
-    Set-Service -Name "DoSvc" -StartupType Disabled -ErrorAction SilentlyContinue
     Write-Log "Delivery Optimization disabled"
 }
 
@@ -604,19 +984,36 @@ $Global:DefaultBloatApps = @(
 function Remove-BloatApps {
     param([string[]]$Apps = $Global:DefaultBloatApps)
     Write-Log "Removing bloatware apps"
+    $failedApps = [System.Collections.Generic.List[string]]::new()
     foreach ($app in $Apps) {
         try {
             $pkg = Get-AppxPackage -Name $app -AllUsers -ErrorAction SilentlyContinue
             if ($null -ne $pkg) {
                 Write-Log "Removing: $app"
-                Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+                foreach ($installedPackage in $pkg) {
+                    Remove-AppxPackage -Package $installedPackage.PackageFullName -AllUsers -ErrorAction Stop
+                    Add-APMSChangeRecord @{
+                        Kind = "IrreversiblePackage"
+                        Package = $installedPackage.PackageFullName
+                    }
+                }
             }
             $prov = Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq $app }
             if ($null -ne $prov) {
-                Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction SilentlyContinue
+                foreach ($provisionedPackage in $prov) {
+                    Remove-AppxProvisionedPackage -Online -PackageName $provisionedPackage.PackageName -ErrorAction Stop
+                    Add-APMSChangeRecord @{
+                        Kind = "IrreversiblePackage"
+                        Package = $provisionedPackage.PackageName
+                    }
+                }
             }
-        } catch { Write-Log "Failed to remove: $app | $_" "WARN" }
+        } catch {
+            $failedApps.Add($app)
+            Write-Log "Failed to remove: $app | $_" "ERROR"
+        }
     }
+    if ($failedApps.Count -gt 0) { throw "Failed to remove app(s): $($failedApps -join ', ')" }
     Write-Log "Bloatware removal complete"
 }
 
@@ -643,7 +1040,10 @@ function Enable-BoostMode {
         Set-ItemProperty -Path $throttle -Name "PowerThrottlingOff" -Value 1 -Type DWord -Force
 
         Write-Log "Boost Mode enabled"
-    } catch { Write-Log "Boost Mode failed: $_" "ERROR" }
+    } catch {
+        Write-Log "Boost Mode failed: $_" "ERROR"
+        throw
+    }
 }
 
 function Disable-BoostMode {
@@ -655,7 +1055,10 @@ function Disable-BoostMode {
             Set-ItemProperty -Path $throttle -Name "PowerThrottlingOff" -Value 0 -Type DWord -Force
         }
         Write-Log "Boost Mode disabled"
-    } catch { Write-Log "Disable Boost Mode failed: $_" "ERROR" }
+    } catch {
+        Write-Log "Disable Boost Mode failed: $_" "ERROR"
+        throw
+    }
 }
 
 function Invoke-RepairTools {
@@ -679,7 +1082,10 @@ function Invoke-RepairTools {
         # Restart Explorer to apply
         Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
         Write-Log "Repair tools complete"
-    } catch { Write-Log "Repair tools failed: $_" "ERROR" }
+    } catch {
+        Write-Log "Repair tools failed: $_" "ERROR"
+        throw
+    }
 }
 
 function Get-StartupItems {
@@ -710,6 +1116,10 @@ function Get-StartupItems {
 
 function Disable-StartupItem {
     param([string]$Name, [string]$RegPath)
+    if ($Global:APMSPreview) {
+        Write-Log "What if: disable startup item $Name from $RegPath"
+        return
+    }
     try {
         $backupPath = $RegPath -replace "\\Run$", "\Run-Disabled"
         if (!(Test-Path $backupPath)) { New-Item -Path $backupPath -Force | Out-Null }
@@ -722,6 +1132,10 @@ function Disable-StartupItem {
 
 function Enable-StartupItem {
     param([string]$Name, [string]$RegPath)
+    if ($Global:APMSPreview) {
+        Write-Log "What if: enable startup item $Name in $RegPath"
+        return
+    }
     try {
         $backupPath = $RegPath -replace "\\Run$", "\Run-Disabled"
         $value = (Get-ItemProperty -Path $backupPath -Name $Name -ErrorAction Stop).$Name
@@ -741,9 +1155,17 @@ function Export-HTMLReport {
     $logContent = Get-Content $LogFile | Out-String
     $encodedLog = [System.Web.HttpUtility]::HtmlEncode($logContent)
     $elapsed    = New-TimeSpan -Start $ScriptStart -End (Get-Date)
+    $summary = Get-APMSResultSummary -Results @($Global:ModuleResults)
     $rows = ($Global:ModuleResults | ForEach-Object {
-        $icon = if ($_.Status -eq "OK") { "OK" } else { "ERROR" }
-        "<tr><td>$($_.Module)</td><td>$icon</td><td>$($_.Elapsed.TotalSeconds.ToString('N1'))s</td></tr>"
+        $moduleName = [System.Web.HttpUtility]::HtmlEncode([string]$_.Module)
+        $status = [System.Web.HttpUtility]::HtmlEncode([string]$_.Status)
+        $errorText = [System.Web.HttpUtility]::HtmlEncode([string]$_.Error)
+        $elapsedText = if ($null -ne $_.Elapsed) {
+            "$($_.Elapsed.TotalSeconds.ToString('N1'))s"
+        } else {
+            [System.Web.HttpUtility]::HtmlEncode([string]$_.ElapsedStr)
+        }
+        "<tr><td>$moduleName</td><td>$status</td><td>$elapsedText</td><td>$errorText</td></tr>"
     }) -join "`n"
 $html = @"
 <!DOCTYPE html><html><head><title>APMS Report</title>
@@ -758,8 +1180,9 @@ pre{background:#222;padding:20px;white-space:pre-wrap;font-size:12px}
 <p><b>Date:</b> $(Get-Date)</p>
 <p><b>Total Freed Space:</b> $freed</p>
 <p><b>Execution Time:</b> $elapsed</p>
+<p><b>Modules:</b> $($summary.Succeeded) succeeded, $($summary.Failed) failed, $($summary.Planned) previewed, $($summary.Skipped) skipped</p>
 <h2>Module Results</h2>
-<table><tr><th>Module</th><th>Status</th><th>Time</th></tr>$rows</table>
+<table><tr><th>Module</th><th>Status</th><th>Time</th><th>Details</th></tr>$rows</table>
 <h2>Logs</h2><pre>$encodedLog</pre>
 </body></html>
 "@
@@ -772,13 +1195,19 @@ pre{background:#222;padding:20px;white-space:pre-wrap;font-size:12px}
 
 function Stop-APMS {
     Export-HTMLReport
+    Export-JSONReport
+    if ($ExportDiagnostics) { [void](Export-APMSDiagnostics) }
     $elapsed = New-TimeSpan -Start $ScriptStart -End (Get-Date)
     Write-Log "Execution Time: $elapsed"
     Write-Log "Total Freed Space: $(Convert-Bytes $Global:TotalFreedBytes)"
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
-    Stop-Transcript | Out-Null
-    exit
+    try { Stop-Transcript -ErrorAction Stop | Out-Null }
+    catch { Write-Log "Unable to stop transcript: $_" "WARN" }
+    $summary = Get-APMSResultSummary -Results @($Global:ModuleResults)
+    if ($summary.Failed -gt 0) { exit 1 }
+    if ($summary.Cancelled -gt 0) { exit 2 }
+    exit 0
 }
 
 # =====================================================================
@@ -786,6 +1215,7 @@ function Stop-APMS {
 # =====================================================================
 
 function Invoke-FullCleanup {
+    Invoke-ModuleSafe "Restore Point"       { New-RestorePoint }
     Invoke-ModuleSafe "Old Logs"             { Clear-OldLogs }
     Invoke-ModuleSafe "Temp Files"           { Clear-TempFiles }
     Invoke-ModuleSafe "DNS Cache"            { Clear-DNS }
@@ -803,6 +1233,60 @@ function Invoke-FullCleanup {
     Invoke-ModuleSafe "Driver Inventory"    { Export-DriverInventory }
 }
 
+function Invoke-DebloatAll {
+    Invoke-ModuleSafe "Disable Telemetry"       { Disable-Telemetry }
+    Invoke-ModuleSafe "Disable Suggestions"     { Disable-Suggestions }
+    Invoke-ModuleSafe "Disable Lockscreen Tips" { Disable-LockscreenTips }
+    Invoke-ModuleSafe "Disable Edge Ads"        { Disable-EdgeAds }
+    Invoke-ModuleSafe "Disable DO Service"      { Disable-DeliveryOptimization }
+    Invoke-ModuleSafe "Remove Bloat Apps"       { Remove-BloatApps }
+}
+
+function Invoke-APMSProfile {
+    param([Parameter(Mandatory)][object]$ProfileData)
+
+    $selection = $ProfileData.Selections
+    if ($selection.PSObject.Properties.Name -contains "RestorePoint" -and $selection.RestorePoint) {
+        Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+    }
+
+    $moduleMap = [ordered]@{
+        Temp          = @{ Name = "Temp Files"; Script = { Clear-TempFiles } }
+        DNS           = @{ Name = "DNS Cache"; Script = { Clear-DNS } }
+        Recycle       = @{ Name = "Recycle Bin"; Script = { Clear-Recycle } }
+        Prefetch      = @{ Name = "Prefetch"; Script = { Clear-Prefetch } }
+        MemDumps      = @{ Name = "Memory Dumps"; Script = { Clear-MemoryDumps } }
+        Browser       = @{ Name = "Browser Cache"; Script = { Clear-BrowserCache } }
+        WinUpdate     = @{ Name = "Windows Update"; Script = { Clear-WindowsUpdateCache } }
+        DelivOpt      = @{ Name = "Delivery Opt."; Script = { Clear-DeliveryOptimization } }
+        WER           = @{ Name = "WER Reports"; Script = { Clear-WER } }
+        GPU           = @{ Name = "GPU Shader Cache"; Script = { Clear-GPUShaderCache } }
+        Defender      = @{ Name = "Defender History"; Script = { Clear-DefenderHistory } }
+        WinSxS        = @{ Name = "WinSxS"; Script = { Optimize-WinSxS } }
+        DISM          = @{ Name = "DISM"; Script = { Invoke-DISMScan } }
+        SFC           = @{ Name = "SFC"; Script = { Invoke-SFCScan } }
+        Telemetry     = @{ Name = "Disable Telemetry"; Script = { Disable-Telemetry } }
+        Suggestions   = @{ Name = "Disable Suggestions"; Script = { Disable-Suggestions } }
+        Lockscreen    = @{ Name = "Disable Lockscreen Tips"; Script = { Disable-LockscreenTips } }
+        EdgeAds       = @{ Name = "Disable Edge Ads"; Script = { Disable-EdgeAds } }
+        DoSvc         = @{ Name = "Disable DO Service"; Script = { Disable-DeliveryOptimization } }
+        Bloat         = @{ Name = "Remove Bloat Apps"; Script = { Remove-BloatApps } }
+        HwSnap        = @{ Name = "HW Snapshot"; Script = { Get-SystemTelemetry } }
+        Drivers       = @{ Name = "Driver Inventory"; Script = { Export-DriverInventory } }
+        Task          = @{ Name = "Scheduled Task"; Script = { Install-ScheduledTask } }
+        BoostEnable   = @{ Name = "Enable Boost Mode"; Script = { Enable-BoostMode } }
+        BoostDisable  = @{ Name = "Restore Power Plan"; Script = { Disable-BoostMode } }
+        Repair        = @{ Name = "Repair Tools"; Script = { Invoke-RepairTools } }
+    }
+
+    foreach ($key in $moduleMap.Keys) {
+        if ($selection.PSObject.Properties.Name -contains $key -and $selection.$key) {
+            Invoke-ModuleSafe $moduleMap[$key].Name $moduleMap[$key].Script
+        }
+    }
+    Invoke-ModuleSafe "Old Logs" { Clear-OldLogs }
+}
+
 # =====================================================================
 # MAIN
 # =====================================================================
@@ -814,20 +1298,78 @@ Write-Log "Execution Path: $PSScriptRoot"
 Write-Log "Silent Mode: $Silent"
 Write-Log "PowerShell Version: $($PSVersionTable.PSVersion)"
 
-New-RestorePoint
-
 # =====================================================================
 # CLI MODE
 # =====================================================================
 
-if ($Full)          { Invoke-FullCleanup; Stop-APMS }
-if ($Temp)          { Invoke-ModuleSafe "Temp Files"      { Clear-TempFiles };         Stop-APMS }
-if ($Browser)       { Invoke-ModuleSafe "Browser Cache"   { Clear-BrowserCache };      Stop-APMS }
-if ($WindowsUpdate) { Invoke-ModuleSafe "Windows Update"  { Clear-WindowsUpdateCache };Stop-APMS }
-if ($DISM)          { Invoke-ModuleSafe "DISM"            { Invoke-DISMScan };         Stop-APMS }
-if ($SFC)           { Invoke-ModuleSafe "SFC"             { Invoke-SFCScan };          Stop-APMS }
-if ($Telemetry)     { Invoke-ModuleSafe "HW Snapshot"     { Get-SystemTelemetry };     Stop-APMS }
-if ($Debloat)       { Invoke-ModuleSafe "Debloat All"     { Invoke-DebloatAll };       Stop-APMS }
+$cliModes = @($Full, $Temp, $Browser, $WindowsUpdate, $DISM, $SFC, $Telemetry, $Debloat) |
+   Where-Object { $_ }
+if ($Profile -and $cliModes.Count -gt 0) {
+   throw "Use -Profile by itself; do not combine it with an individual CLI module switch."
+}
+if ($cliModes.Count -gt 1) {
+   throw "Select only one CLI mode at a time."
+}
+if ($Rollback -and ($Profile -or $cliModes.Count -gt 0)) {
+   throw "-Rollback cannot be combined with a profile or cleanup module switch."
+}
+
+if ($Rollback) {
+   Invoke-ModuleSafe "Restore Previous Changes" { Restore-APMSChanges }
+   Stop-APMS
+}
+
+if ($ExportDiagnostics -and !$Profile -and !$Rollback -and $cliModes.Count -eq 0) {
+   $archive = Export-APMSDiagnostics
+   Write-Log "Diagnostics archive: $archive"
+   try { Stop-Transcript -ErrorAction Stop | Out-Null }
+   catch { Write-Log "Unable to stop transcript: $_" "WARN" }
+   exit
+}
+
+if ($Profile) {
+   $profileData = Read-APMSProfile -Path $Profile -ProfilesDirectory $ProfilesPath
+   Invoke-APMSProfile -ProfileData $profileData
+   Stop-APMS
+}
+
+if ($Full) {
+   Invoke-FullCleanup
+   Stop-APMS
+}
+if ($Temp) {
+   Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+   Invoke-ModuleSafe "Temp Files" { Clear-TempFiles }
+   Stop-APMS
+}
+if ($Browser) {
+   Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+   Invoke-ModuleSafe "Browser Cache" { Clear-BrowserCache }
+   Stop-APMS
+}
+if ($WindowsUpdate) {
+   Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+   Invoke-ModuleSafe "Windows Update" { Clear-WindowsUpdateCache }
+   Stop-APMS
+}
+if ($DISM) {
+   Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+   Invoke-ModuleSafe "DISM" { Invoke-DISMScan }
+   Stop-APMS
+}
+if ($SFC) {
+   Invoke-ModuleSafe "Restore Point" { New-RestorePoint }
+   Invoke-ModuleSafe "SFC" { Invoke-SFCScan }
+   Stop-APMS
+}
+if ($Telemetry) {
+   Invoke-ModuleSafe "HW Snapshot" { Get-SystemTelemetry }
+   Stop-APMS
+}
+if ($Debloat) {
+   Invoke-DebloatAll
+   Stop-APMS
+}
 
 # =====================================================================
 # WPF GUI
@@ -1160,6 +1702,15 @@ public class DwmHelper {
                 <Button x:Name="BtnSelectNone" Content="Clear Selection" Style="{StaticResource PresetButton}" Margin="0,0,8,0"/>
                 <Button x:Name="BtnSelectSafe" Content="Safe Defaults"   Style="{StaticResource PresetButton}" Margin="0,0,8,0"/>
 
+                <TextBlock x:Name="TxtProfileLabel" Text="Profile"
+                           Foreground="#BBBBBB" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                <ComboBox x:Name="CmbProfile" Width="140" Height="30"
+                          Background="#2A2A2A" Foreground="#F0F0F0"
+                          BorderBrush="#555" Margin="0,0,8,0"
+                          VerticalContentAlignment="Center" FontSize="12"/>
+                <Button x:Name="BtnLoadProfile" Content="Load Profile"
+                        Style="{StaticResource PresetButton}" Margin="0,0,12,0"/>
+
                 <!-- Language selector (right-aligned) -->
                 <ComboBox x:Name="CmbLanguage" Width="90" Height="30"
                           Background="#2A2A2A" Foreground="#F0F0F0"
@@ -1316,6 +1867,10 @@ public class DwmHelper {
                             <TextBlock x:Name="HdrSafety" Style="{StaticResource SectionHeader}" Text="Safety"/>
                             <CheckBox x:Name="ChkRestorePoint"
                                       ToolTip="Creates a System Restore point before running any modules." Style="{StaticResource OptionCheck}" Content="Create restore point before running" IsChecked="True"/>
+                            <CheckBox x:Name="ChkPreview"
+                                      ToolTip="Lists selected modules without performing system changes." Style="{StaticResource OptionCheck}" Content="Preview only (no changes)"/>
+                            <Button x:Name="BtnRollback" Content="Restore Last Changes"
+                                    Style="{StaticResource SecondaryButton}" Height="30" FontSize="11" Margin="0,8,0,0"/>
                         </StackPanel>
                     </Border>
 
@@ -1416,6 +1971,7 @@ public class DwmHelper {
                                     <TextBlock x:Name="TxtFreedTotal"   Foreground="#AAAAAA" FontSize="12" Margin="0,0,24,0"/>
                                     <TextBlock x:Name="TxtElapsedTotal" Foreground="#AAAAAA" FontSize="12"/>
                                 </StackPanel>
+                                <TextBlock x:Name="TxtModuleSummary" Foreground="#AAAAAA" FontSize="12" Margin="0,6,0,0"/>
                             </StackPanel>
                         </Border>
 
@@ -1424,7 +1980,11 @@ public class DwmHelper {
 
                 <!-- Results action buttons -->
                 <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="20,10">
+                    <Button x:Name="BtnCancelRun" Content="Stop after current module"
+                            Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Visibility="Collapsed"/>
                     <Button x:Name="BtnOpenReport" Content="Open Report"
+                            Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Visibility="Collapsed"/>
+                    <Button x:Name="BtnExportDiagnostics" Content="Export Diagnostics"
                             Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Visibility="Collapsed"/>
                     <Button x:Name="BtnRunAgain"   Content="Run Again"
                             Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Visibility="Collapsed"/>
@@ -1484,7 +2044,8 @@ if ($verMatch.Success -and $verMatch.Groups[1].Value -ne '<SET_BY_MAINTAINER>') 
 
 # Wire title bar buttons
 $window.FindName("BtnMinimize").Add_Click({ $window.WindowState = "Minimized" })
-$window.FindName("BtnClose").Add_Click({ $window.Close() })
+$btnTitleClose = $window.FindName("BtnClose")
+$btnTitleClose.Add_Click({ $window.Close() })
 
 # Drag to move + double-click to maximize/restore
 $dragArea = $window.FindName("DragArea")
@@ -1506,6 +2067,8 @@ $btnNext        = $window.FindName("BtnNext")
 $btnSelectAll   = $window.FindName("BtnSelectAll")
 $btnSelectNone  = $window.FindName("BtnSelectNone")
 $btnSelectSafe  = $window.FindName("BtnSelectSafe")
+$cmbProfile     = $window.FindName("CmbProfile")
+$btnLoadProfile = $window.FindName("BtnLoadProfile")
 $subtitle       = $window.FindName("PageSubtitle")
 $dot1           = $window.FindName("Dot1")
 $dot2           = $window.FindName("Dot2")
@@ -1520,7 +2083,10 @@ $resultsCard    = $window.FindName("ResultsCard")
 $resultsList    = $window.FindName("ResultsList")
 $txtFreedTotal  = $window.FindName("TxtFreedTotal")
 $txtElapsedTotal= $window.FindName("TxtElapsedTotal")
+$txtModuleSummary = $window.FindName("TxtModuleSummary")
+$btnCancelRun   = $window.FindName("BtnCancelRun")
 $btnOpenReport  = $window.FindName("BtnOpenReport")
+$btnExportDiagnostics = $window.FindName("BtnExportDiagnostics")
 $btnRunAgain    = $window.FindName("BtnRunAgain")
 $btnCloseApp    = $window.FindName("BtnCloseApp")
 
@@ -1549,6 +2115,8 @@ $chkHwSnap      = $window.FindName("ChkHwSnap")
 $chkDrivers     = $window.FindName("ChkDrivers")
 $chkTask        = $window.FindName("ChkTask")
 $chkRestorePoint= $window.FindName("ChkRestorePoint")
+$chkPreview     = $window.FindName("ChkPreview")
+$btnRollback    = $window.FindName("BtnRollback")
 $chkBoostEnable = $window.FindName("ChkBoostEnable")
 $chkBoostDisable= $window.FindName("ChkBoostDisable")
 $chkRepair      = $window.FindName("ChkRepair")
@@ -1563,6 +2131,12 @@ function Update-UILanguage {
     $btnSelectAll.Content  = Get-S "SelectAll"
     $btnSelectNone.Content = Get-S "ClearSel"
     $btnSelectSafe.Content = Get-S "SafeDef"
+    $window.FindName("TxtProfileLabel").Text = Get-S "ProfileLabel"
+    $btnLoadProfile.Content = Get-S "LoadProfile"
+    $chkPreview.Content = Get-S "PreviewOnly"
+    $btnRollback.Content = Get-S "RollbackChanges"
+    $btnCancelRun.Content = Get-S "CancelRun"
+    $btnExportDiagnostics.Content = Get-S "ExportDiagnostics"
     $window.FindName("HdrTempFiles").Text   = Get-S "TempFiles"
     $window.FindName("HdrBrowserCache").Text= Get-S "BrowserCache"
     $window.FindName("HdrWinUpdate").Text   = Get-S "WindowsUpdate"
@@ -1720,7 +2294,82 @@ function Set-SafeDefaults {
     $chkHwSnap.IsChecked=$true;$chkDrivers.IsChecked=$false;$chkTask.IsChecked=$false
     $chkRestorePoint.IsChecked=$true;$chkBoostEnable.IsChecked=$false
     $chkBoostDisable.IsChecked=$false;$chkRepair.IsChecked=$false
+    $chkPreview.IsChecked=[bool]$WhatIfPreference
+        $Global:APMSPreview = [bool]$WhatIfPreference
 }
+
+function Set-GuiProfile {
+    param([Parameter(Mandatory)][object]$ProfileData)
+
+    $controls = @{
+        RestorePoint=$chkRestorePoint;Temp=$chkTemp;DNS=$chkDNS;Recycle=$chkRecycle
+        Prefetch=$chkPrefetch;MemDumps=$chkMemDumps;Browser=$chkBrowser
+        WinUpdate=$chkWinUpdate;DelivOpt=$chkDelivOpt;WER=$chkWER;GPU=$chkGPU
+        Defender=$chkDefender;WinSxS=$chkWinSxS;DISM=$chkDISM;SFC=$chkSFC
+        Telemetry=$chkTelemetry;Suggestions=$chkSuggestions;Lockscreen=$chkLockscreen
+        EdgeAds=$chkEdgeAds;DoSvc=$chkDoSvc;Bloat=$chkBloat;HwSnap=$chkHwSnap
+        Drivers=$chkDrivers;Task=$chkTask;BoostEnable=$chkBoostEnable
+        BoostDisable=$chkBoostDisable;Repair=$chkRepair
+    }
+
+    foreach ($control in $controls.Values) { $control.IsChecked = $false }
+    foreach ($property in $ProfileData.Selections.PSObject.Properties) {
+        $controls[$property.Name].IsChecked = [bool]$property.Value
+    }
+}
+
+$cmbProfile.Items.Clear()
+if (Test-Path -LiteralPath $ProfilesPath -PathType Container) {
+    Get-ChildItem -LiteralPath $ProfilesPath -Filter "*.json" -File |
+        Sort-Object Name |
+        ForEach-Object {
+            $item = [System.Windows.Controls.ComboBoxItem]::new()
+            $item.Content = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
+            $item.Tag = $_.FullName
+            [void]$cmbProfile.Items.Add($item)
+        }
+}
+$cmbProfile.SelectedIndex = -1
+
+$btnLoadProfile.Add_Click({
+    $selectedProfile = $cmbProfile.SelectedItem
+    if ($null -eq $selectedProfile) {
+        [void][System.Windows.MessageBox]::Show("Select a profile first.", "APMS")
+        return
+    }
+    try {
+        $profileData = Read-APMSProfile -Path $selectedProfile.Tag -ProfilesDirectory $ProfilesPath
+        Set-GuiProfile -ProfileData $profileData
+        Write-Log "Loaded profile: $($profileData.Name)"
+    } catch {
+        Write-Log "Unable to load profile: $_" "ERROR"
+        [void][System.Windows.MessageBox]::Show($_.Exception.Message, "APMS profile error")
+    }
+})
+
+$chkPreview.IsChecked = [bool]$WhatIfPreference
+$chkPreview.Add_Checked({ $Global:APMSPreview = $true })
+$chkPreview.Add_Unchecked({ $Global:APMSPreview = [bool]$WhatIfPreference })
+$btnRollback.IsEnabled = [bool](Get-ChildItem -LiteralPath $BackupsPath -Filter "Changes_*.jsonl" -File -ErrorAction SilentlyContinue)
+$btnRollback.Add_Click({
+    $answer = [System.Windows.MessageBox]::Show(
+        "Restore registry and service settings recorded by APMS? Removed Store apps cannot be restored automatically.",
+        "APMS rollback",
+        [System.Windows.MessageBoxButton]::YesNo,
+        [System.Windows.MessageBoxImage]::Warning
+    )
+    if ($answer -ne [System.Windows.MessageBoxResult]::Yes) { return }
+    try {
+        $rollbackResult = Restore-APMSChanges
+        [void][System.Windows.MessageBox]::Show(
+            "Restored $($rollbackResult.Restored) change(s).",
+            "APMS rollback"
+        )
+    } catch {
+        Write-Log "Rollback failed: $_" "ERROR"
+        [void][System.Windows.MessageBox]::Show($_.Exception.Message, "APMS rollback error")
+    }
+})
 
 # -----------------------------------------------------------------------
 # Startup manager helpers
@@ -1748,17 +2397,24 @@ function Start-AsyncRun {
     param([hashtable]$Selections)
 
     Set-Page 4
+    $btnTitleClose.IsEnabled = $false
     $prgMain.Value    = 0
     $txtCurrentMod.Text = Get-S "SubProgress"
     $resultsCard.Visibility = "Collapsed"
+    $btnCancelRun.Visibility = "Visible"
+    $btnCancelRun.IsEnabled = $true
     $btnOpenReport.Visibility = "Collapsed"
+    $btnExportDiagnostics.Visibility = "Collapsed"
     $btnRunAgain.Visibility   = "Collapsed"
     $btnCloseApp.Visibility   = "Collapsed"
+    $txtModuleSummary.Text = ""
 
     # Reset results for this run
     $Global:ModuleResults   = [System.Collections.Generic.List[PSCustomObject]]::new()
     $Global:TotalFreedBytes = 0
     $Global:ProgressQueue   = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $Global:CancellationRequested = [System.Threading.ManualResetEventSlim]::new($false)
+    $previewMode = [bool]($Selections.Preview -or $WhatIfPreference)
 
     # Build module list from selections
     $modules = [System.Collections.Generic.List[hashtable]]::new()
@@ -1797,6 +2453,28 @@ function Start-AsyncRun {
     $dispatcher = $window.Dispatcher
     $modulesCopy = $modules
 
+    $workerFunctionNames = @(
+        "Write-Log", "Add-APMSChangeRecord", "Set-APMSRegistryValue",
+        "Set-APMSServiceStartup", "Convert-Bytes", "Stop-ServiceSafe",
+        "Start-ServiceSafe", "Test-FreeSpace", "New-RestorePoint",
+        "Remove-FolderContent", "Clear-OldLogs", "Clear-TempFiles",
+        "Clear-DNS", "Clear-Recycle", "Clear-WindowsUpdateCache",
+        "Clear-WER", "Clear-BrowserCache", "Clear-DeliveryOptimization",
+        "Clear-GPUShaderCache", "Clear-DefenderHistory", "Clear-MemoryDumps",
+        "Clear-Prefetch", "Optimize-WinSxS", "Invoke-DISMScan",
+        "Invoke-SFCScan", "Export-DriverInventory", "Get-SystemTelemetry",
+        "Install-ScheduledTask", "Disable-Telemetry", "Disable-Suggestions",
+        "Disable-LockscreenTips", "Disable-EdgeAds",
+        "Disable-DeliveryOptimization", "Remove-BloatApps",
+        "Enable-BoostMode", "Disable-BoostMode", "Invoke-RepairTools"
+    )
+    $workerFunctions = @{}
+    foreach ($functionName in $workerFunctionNames) {
+        $workerFunctions[$functionName] = (
+            Get-Command -Name $functionName -CommandType Function -ErrorAction Stop
+        ).ScriptBlock.ToString()
+    }
+
     $runspace = [runspacefactory]::CreateRunspace()
     $runspace.ApartmentState = "STA"
     $runspace.ThreadOptions  = "ReuseThread"
@@ -1804,15 +2482,26 @@ function Start-AsyncRun {
 
     # Pass needed variables into runspace
     $runspace.SessionStateProxy.SetVariable("modulesCopy",       $modulesCopy)
+    $runspace.SessionStateProxy.SetVariable("HelperFunctions",  $workerFunctions)
     $runspace.SessionStateProxy.SetVariable("Global:ModuleResults",    $Global:ModuleResults)
     $runspace.SessionStateProxy.SetVariable("Global:TotalFreedBytes",  $Global:TotalFreedBytes)
     $runspace.SessionStateProxy.SetVariable("Global:ProgressQueue",    $Global:ProgressQueue)
     $runspace.SessionStateProxy.SetVariable("Global:ExcludedPaths",    $Global:ExcludedPaths)
+    $runspace.SessionStateProxy.SetVariable("Global:DefaultBloatApps", $Global:DefaultBloatApps)
+    $runspace.SessionStateProxy.SetVariable("Global:Settings",         $Global:Settings)
+    $runspace.SessionStateProxy.SetVariable("Global:APMSScriptPath",   $Global:APMSScriptPath)
+    $runspace.SessionStateProxy.SetVariable("Global:ChangeManifestFile", $ChangeManifestFile)
+    $runspace.SessionStateProxy.SetVariable("Global:APMSPreview", $previewMode)
+    $runspace.SessionStateProxy.SetVariable("WhatIfPreference", $previewMode)
     $runspace.SessionStateProxy.SetVariable("LogFile",           $LogFile)
     $runspace.SessionStateProxy.SetVariable("LogsPath",          $LogsPath)
     $runspace.SessionStateProxy.SetVariable("ReportsPath",       $ReportsPath)
+    $runspace.SessionStateProxy.SetVariable("BackupsPath",       $BackupsPath)
+    $runspace.SessionStateProxy.SetVariable("JsonReportFile",    $JsonReportFile)
+    $runspace.SessionStateProxy.SetVariable("CoreModulePath",   $CoreModulePath)
     $runspace.SessionStateProxy.SetVariable("Date",              $Date)
     $runspace.SessionStateProxy.SetVariable("ScriptStart",       $ScriptStart)
+    $runspace.SessionStateProxy.SetVariable("Language",          $Global:Settings.Language)
     $runspace.SessionStateProxy.SetVariable("Silent",            $Silent)
     $runspace.SessionStateProxy.SetVariable("dispatcher",        $dispatcher)
     $runspace.SessionStateProxy.SetVariable("prgMain",           $prgMain)
@@ -1823,85 +2512,32 @@ function Start-AsyncRun {
     $runspace.SessionStateProxy.SetVariable("resultsList",       $resultsList)
     $runspace.SessionStateProxy.SetVariable("txtFreedTotal",     $txtFreedTotal)
     $runspace.SessionStateProxy.SetVariable("txtElapsedTotal",   $txtElapsedTotal)
+    $runspace.SessionStateProxy.SetVariable("txtModuleSummary",  $txtModuleSummary)
+    $runspace.SessionStateProxy.SetVariable("btnCancelRun",      $btnCancelRun)
+    $runspace.SessionStateProxy.SetVariable("btnTitleClose",     $btnTitleClose)
+    $runspace.SessionStateProxy.SetVariable("btnExportDiagnostics", $btnExportDiagnostics)
     $runspace.SessionStateProxy.SetVariable("btnOpenReport",     $btnOpenReport)
     $runspace.SessionStateProxy.SetVariable("btnRunAgain",       $btnRunAgain)
     $runspace.SessionStateProxy.SetVariable("btnCloseApp",       $btnCloseApp)
     $runspace.SessionStateProxy.SetVariable("ReportFile",        $ReportFile)
+    $runspace.SessionStateProxy.SetVariable("ScriptStart",       $ScriptStart)
+    $runspace.SessionStateProxy.SetVariable("CancellationRequested", $Global:CancellationRequested)
+    $runspace.SessionStateProxy.SetVariable("PreviewMode",        $previewMode)
     $runspace.SessionStateProxy.SetVariable("PSScriptRoot",      $PSScriptRoot)
     $runspace.SessionStateProxy.SetVariable("RestoreName",       $RestoreName)
     $runspace.SessionStateProxy.SetVariable("SkipRestorePoint",  $SkipRestorePoint)
     $runspace.SessionStateProxy.SetVariable("TranscriptFile",    $TranscriptFile)
-
     $ps = [powershell]::Create()
     $ps.Runspace = $runspace
 
     [void]$ps.AddScript({
 
         # Re-define functions needed in the runspace
-        function Convert-Bytes {
-            param([Int64]$Bytes)
-            switch ($Bytes) {
-                { $_ -ge 1GB } { return "{0:N2} GB" -f ($Bytes / 1GB) }
-                { $_ -ge 1MB } { return "{0:N2} MB" -f ($Bytes / 1MB) }
-                { $_ -ge 1KB } { return "{0:N2} KB" -f ($Bytes / 1KB) }
-                default        { return "$Bytes B" }
-            }
-        }
-        function Write-Log {
-            param([string]$Message, [string]$Level = "INFO")
-            $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [$Level] $Message"
-            try { [System.IO.File]::AppendAllText($LogFile, $line + [Environment]::NewLine) } catch {}
-        }
-        function Stop-ServiceSafe {
-            param([string]$Name)
-            try {
-                $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
-                if ($null -eq $svc) { return }
-                if ($svc.Status -ne "Stopped") {
-                    Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-                    $svc.WaitForStatus("Stopped","00:00:10")
-                }
-            } catch {}
-        }
-        function Start-ServiceSafe {
-            param([string]$Name)
-            try {
-                $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
-                if ($null -eq $svc) { return }
-                if ($svc.Status -ne "Running") {
-                    Start-Service -Name $Name -ErrorAction SilentlyContinue
-                    $svc.WaitForStatus("Running","00:00:10")
-                }
-            } catch {}
-        }
-        function Test-FreeSpace {
-            param([int]$MinimumGB = 5)
-            try {
-                $freeGB = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
-                return ($freeGB -ge $MinimumGB)
-            } catch { return $false }
-        }
-        function Remove-FolderContent {
-            param([string]$Path)
-            if ([string]::IsNullOrWhiteSpace($Path)) { return }
-            foreach ($excl in $Global:ExcludedPaths) {
-                if ($Path.StartsWith($excl,[System.StringComparison]::OrdinalIgnoreCase)) { return }
-            }
-            if (!(Test-Path $Path)) { return }
-            try {
-                $items = Get-ChildItem -Path $Path -Force -Recurse -ErrorAction SilentlyContinue |
-                    Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 }
-                $size = ($items | Measure-Object -Property Length -Sum).Sum
-                if ($null -eq $size) { $size = 0 }
-                foreach ($item in $items) {
-                    try {
-                        if ($item.Extension -in @(".etl",".blf")) { continue }
-                        Remove-Item -LiteralPath $item.FullName -Force -Recurse -ErrorAction SilentlyContinue
-                    } catch {}
-                }
-                $Global:TotalFreedBytes += $size
-                Write-Log "Cleaned: $Path | Freed: $(Convert-Bytes $size)"
-            } catch { Write-Log "Cleanup failed: $Path | $_" "ERROR" }
+        Import-Module $CoreModulePath -Force -ErrorAction Stop
+        foreach ($functionName in $HelperFunctions.Keys) {
+            Set-Item -Path "Function:\$functionName" `
+                -Value ([scriptblock]::Create($HelperFunctions[$functionName])) `
+                -ErrorAction Stop
         }
 
         $i = 0
@@ -1909,6 +2545,9 @@ function Start-AsyncRun {
             $i++
             $pct = [int](($i - 1) / $total * 100)
             $name = $mod.Name
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $status = "OK"
+            $errorMessage = $null
 
             $dispatcher.Invoke([action]{
                 $prgMain.Value       = $pct
@@ -1916,35 +2555,97 @@ function Start-AsyncRun {
                 $txtCurrentMod.Text  = $name
             })
 
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $status = "OK"
-            try { & $mod.Script } catch { $status = "ERROR"; Write-Log "Module failed: $name | $_" "ERROR" }
+            if ($CancellationRequested.IsSet) {
+                $status = "CANCELLED"
+            } elseif ($PreviewMode) {
+                $status = "PREVIEW"
+                Write-Log "What if: would run module $name"
+            } else {
+                try {
+                    $moduleScript = [scriptblock]::Create($mod.Script.ToString())
+                    $moduleOutput = @(& $moduleScript)
+                    $skipResult = $moduleOutput |
+                        Where-Object {
+                            $statusProperty = $_.PSObject.Properties["APMSStatus"]
+                            $null -ne $statusProperty -and $statusProperty.Value -eq "SKIPPED"
+                        } |
+                        Select-Object -First 1
+                    if ($null -ne $skipResult) {
+                        $status = "SKIPPED"
+                        $errorMessage = [string]$skipResult.Reason
+                        Write-Log "Skipped module: $name | $errorMessage" "WARN"
+                    }
+                } catch {
+                    $status = "ERROR"
+                    $errorMessage = $_.Exception.Message
+                    Write-Log "Module failed: $name | $_" "ERROR"
+                }
+            }
             $sw.Stop()
 
             $elapsed = $sw.Elapsed
             $Global:ModuleResults.Add([PSCustomObject]@{
                 Module     = $name
                 Status     = $status
-                StatusColor= if ($status -eq "OK") { "#4CAF50" } else { "#F44336" }
+                Error      = $errorMessage
+                StatusColor= switch ($status) {
+                    "OK" { "#4CAF50" }
+                    "ERROR" { "#F44336" }
+                    "PREVIEW" { "#D7A600" }
+                    "SKIPPED" { "#777777" }
+                    default { "#777777" }
+                }
                 ElapsedStr = "$($elapsed.TotalSeconds.ToString('N1'))s"
                 Elapsed    = $elapsed
             })
+
+            if ($CancellationRequested.IsSet) {
+                for ($pendingIndex = $i; $pendingIndex -lt $total; $pendingIndex++) {
+                    $pendingModule = $modulesCopy[$pendingIndex]
+                    $Global:ModuleResults.Add([PSCustomObject]@{
+                        Module = $pendingModule.Name
+                        Status = "CANCELLED"
+                        Error = $null
+                        StatusColor = "#777777"
+                        ElapsedStr = "0.0s"
+                        Elapsed = [TimeSpan]::Zero
+                    })
+                }
+                break
+            }
         }
 
         # Finalize on UI thread
         $freed   = Convert-Bytes $Global:TotalFreedBytes
         $elapsed = New-TimeSpan -Start $ScriptStart -End (Get-Date)
         $results = $Global:ModuleResults
+        $summary = Get-APMSResultSummary -Results @($results)
+        $summaryText = if ($Language -eq "es") {
+            "$($summary.Succeeded) correctos, $($summary.Failed) errores, $($summary.Planned) previstos, $($summary.Skipped) omitidos, $($summary.Cancelled) cancelados"
+        } else {
+            "$($summary.Succeeded) succeeded, $($summary.Failed) failed, $($summary.Planned) previewed, $($summary.Skipped) skipped, $($summary.Cancelled) cancelled"
+        }
+        $completionText = if ($PreviewMode) {
+            if ($Language -eq "es") { "Vista previa completada" } else { "Preview complete" }
+        } elseif ($CancellationRequested.IsSet) {
+            if ($Language -eq "es") { "Detenido despues del modulo actual" } else { "Stopped after current module" }
+        } else {
+            if ($Language -eq "es") { "Ejecucion completa" } else { "Run complete" }
+        }
 
         $dispatcher.Invoke([action]{
             $prgMain.Value      = 100
             $txtPct.Text        = "100%"
-            $txtCurrentMod.Text = "Done"
+            $txtCurrentMod.Text = $completionText
             $resultsList.ItemsSource  = $results
             $txtFreedTotal.Text       = "Space freed: $freed"
             $txtElapsedTotal.Text     = "Time: $($elapsed.ToString('mm\:ss'))"
+            $txtModuleSummary.Text    = $summaryText
             $resultsCard.Visibility   = "Visible"
+            $btnCancelRun.Visibility  = "Collapsed"
+            $btnTitleClose.IsEnabled  = $true
             $btnOpenReport.Visibility = "Visible"
+            $btnExportDiagnostics.Visibility = "Visible"
             $btnRunAgain.Visibility   = "Visible"
             $btnCloseApp.Visibility   = "Visible"
         })
@@ -1955,28 +2656,90 @@ function Start-AsyncRun {
             $logContent = Get-Content $LogFile | Out-String
             $encodedLog = [System.Web.HttpUtility]::HtmlEncode($logContent)
             $rows = ($results | ForEach-Object {
-                "<tr><td>$($_.Module)</td><td>$($_.Status)</td><td>$($_.ElapsedStr)</td></tr>"
+                $moduleName = [System.Web.HttpUtility]::HtmlEncode([string]$_.Module)
+                $statusText = [System.Web.HttpUtility]::HtmlEncode([string]$_.Status)
+                $errorText = [System.Web.HttpUtility]::HtmlEncode([string]$_.Error)
+                "<tr><td>$moduleName</td><td>$statusText</td><td>$($_.ElapsedStr)</td><td>$errorText</td></tr>"
             }) -join "`n"
-            $html = "<!DOCTYPE html><html><head><title>APMS Report</title><style>body{background:#111;color:#eee;font-family:Arial;padding:30px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #555;padding:8px}pre{background:#222;padding:20px;white-space:pre-wrap}</style></head><body><h1>APMS Report</h1><p><b>Date:</b> $(Get-Date)</p><p><b>Space freed:</b> $freed</p><p><b>Time:</b> $elapsed</p><h2>Modules</h2><table><tr><th>Module</th><th>Status</th><th>Time</th></tr>$rows</table><h2>Logs</h2><pre>$encodedLog</pre></body></html>"
+            $html = "<!DOCTYPE html><html><head><title>APMS Report</title><style>body{background:#111;color:#eee;font-family:Arial;padding:30px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #555;padding:8px}pre{background:#222;padding:20px;white-space:pre-wrap}</style></head><body><h1>APMS Report</h1><p><b>Date:</b> $(Get-Date)</p><p><b>Space freed:</b> $freed</p><p><b>Time:</b> $elapsed</p><p><b>Results:</b> $summaryText</p><h2>Modules</h2><table><tr><th>Module</th><th>Status</th><th>Time</th><th>Details</th></tr>$rows</table><h2>Logs</h2><pre>$encodedLog</pre></body></html>"
             Set-Content -Path $ReportFile -Value $html -Encoding UTF8
-        } catch {}
+            [ordered]@{
+                AppVersion = "1.3.0"
+                GeneratedAt = (Get-Date).ToString("o")
+                DurationSeconds = [math]::Round($elapsed.TotalSeconds, 2)
+                TotalFreedBytes = [Int64]$Global:TotalFreedBytes
+                Summary = $summary
+                Modules = @($results)
+            } | ConvertTo-Json -Depth 8 |
+                Set-Content -LiteralPath $JsonReportFile -Encoding UTF8
+        } catch {
+            Write-Log "Unable to generate run reports: $_" "ERROR"
+        }
     })
 
-    [void]$ps.BeginInvoke()
-
-    # Result buttons
-    $btnOpenReport.Add_Click({ Start-Process $ReportFile })
-    $btnRunAgain.Add_Click({
-        Set-Page 1
-        $btnOpenReport.Visibility = "Collapsed"
-        $btnRunAgain.Visibility   = "Collapsed"
-        $btnCloseApp.Visibility   = "Collapsed"
+    $asyncHandle = $ps.BeginInvoke()
+    $runTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $runTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $runTimer.Add_Tick({
+        if ($asyncHandle.IsCompleted) {
+            $runTimer.Stop()
+            try {
+                [void]$ps.EndInvoke($asyncHandle)
+                foreach ($streamError in $ps.Streams.Error) {
+                    Write-Log "Background execution error: $streamError" "ERROR"
+                }
+            } catch {
+                Write-Log "Background execution failed: $_" "ERROR"
+                $btnTitleClose.IsEnabled = $true
+                $btnCancelRun.Visibility = "Collapsed"
+                $btnCloseApp.Visibility = "Visible"
+            } finally {
+                $ps.Dispose()
+                $runspace.Close()
+                $runspace.Dispose()
+            }
+        }
     })
-    $btnCloseApp.Add_Click({
-        try { Stop-Transcript | Out-Null } catch {}
-        $window.Close()
-    })
+    $runTimer.Start()
 }
+
+$btnOpenReport.Add_Click({
+    if (Test-Path -LiteralPath $ReportFile -PathType Leaf) {
+        Start-Process -FilePath $ReportFile -ErrorAction Stop
+    } else {
+        [void][System.Windows.MessageBox]::Show("The report file is not available.", "APMS")
+    }
+})
+$btnExportDiagnostics.Add_Click({
+    try {
+        $archive = Export-APMSDiagnostics
+        if ($null -eq $archive) {
+            [void][System.Windows.MessageBox]::Show("Diagnostics export skipped by WhatIf.", "APMS")
+            return
+        }
+        [void][System.Windows.MessageBox]::Show("Diagnostics saved to:`n$archive", "APMS")
+    } catch {
+        Write-Log "Diagnostics export failed: $_" "ERROR"
+        [void][System.Windows.MessageBox]::Show($_.Exception.Message, "APMS diagnostics error")
+    }
+})
+$btnCancelRun.Add_Click({
+    $Global:CancellationRequested.Set()
+    $btnCancelRun.IsEnabled = $false
+    $txtCurrentMod.Text = Get-S "CancelRun"
+})
+$btnRunAgain.Add_Click({
+    Set-Page 1
+    $btnOpenReport.Visibility = "Collapsed"
+    $btnExportDiagnostics.Visibility = "Collapsed"
+    $btnRunAgain.Visibility = "Collapsed"
+    $btnCloseApp.Visibility = "Collapsed"
+})
+$btnCloseApp.Add_Click({
+    try { Stop-Transcript -ErrorAction Stop | Out-Null }
+    catch { Write-Log "Unable to stop transcript: $_" "WARN" }
+    $window.Close()
+})
 
 # -----------------------------------------------------------------------
 # Wire navigation
@@ -2016,6 +2779,23 @@ $btnNext.Add_Click({
             BoostEnable   = [bool]$chkBoostEnable.IsChecked
             BoostDisable  = [bool]$chkBoostDisable.IsChecked
             Repair        = [bool]$chkRepair.IsChecked
+            Preview       = [bool]($chkPreview.IsChecked -or $WhatIfPreference)
+        }
+
+        $selectedActions = @($sel.GetEnumerator() |
+            Where-Object { $_.Key -notin @("RestorePoint", "Preview") -and $_.Value })
+        if ($selectedActions.Count -eq 0) {
+            [void][System.Windows.MessageBox]::Show((Get-S "NoModules"), "APMS")
+            return
+        }
+        if ($sel.Bloat) {
+            $answer = [System.Windows.MessageBox]::Show(
+                (Get-S "ConfirmDebloat"),
+                "APMS",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Warning
+            )
+            if ($answer -ne [System.Windows.MessageBoxResult]::Yes) { return }
         }
         Start-AsyncRun -Selections $sel
     }

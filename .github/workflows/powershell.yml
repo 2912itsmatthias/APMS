@@ -1,0 +1,29 @@
+name: PowerShell validation
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install validation modules
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 3.4.0 -Scope CurrentUser -Force
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+      - name: Run Pester tests
+        shell: pwsh
+        run: Invoke-Pester -Path .\tests\APMS.Core.Tests.ps1
+      - name: Analyze PowerShell source
+        shell: pwsh
+        run: |
+          $issues = @('.\APMS.ps1', '.\APMS.Core.psm1') |
+            ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error }
+          if ($issues) {
+            $issues | Format-Table -AutoSize
+            throw "PSScriptAnalyzer reported errors."
+          }

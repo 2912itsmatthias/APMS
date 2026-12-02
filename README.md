@@ -1,12 +1,24 @@
 # APMS — Advanced Performance Management Suite
 
-## Version 1.2.9
+## Version 1.3.0
 
 [![Download](https://img.shields.io/github/v/release/ItsMattsTheWolf/APMS?label=Download&style=for-the-badge&logo=github)](https://github.com/ItsMattsTheWolf/APMS/releases/latest/download/Clean.zip)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](Licence.md)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-informational?style=for-the-badge&logo=windows)](https://github.com/ItsMattsTheWolf/APMS)
 
 A Windows cleanup, debloat and maintenance tool with a native dark-mode GUI. Select exactly what you want to clean or tweak, run it, and get a full HTML report — no installation required.
+
+---
+
+## What's new in 1.3.0
+
+- **Preview mode** — use `-WhatIf` or select Preview in the GUI to list modules without running them.
+- **Confirmation prompts** — CLI commands support `-Confirm`; app removal also requires confirmation in the GUI.
+- **Reversible privacy changes** — registry and service settings are recorded and can be restored. Removed Store apps are listed but cannot be reinstalled automatically.
+- **JSON profiles** — load and edit profiles in `Profiles\`; choose one in the GUI or use `-Profile safe`.
+- **Execution controls** — view progress, stop after the current module, and see an outcome summary.
+- **Diagnostics export** — bundle logs and reports into a local ZIP; inspect it before sharing because it may contain system details.
+- **Structured JSON report** — every run exports module statuses and errors alongside the HTML report.
 
 ---
 
@@ -72,6 +84,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "APMS.ps1" -Silent -Full
 | `-Debloat`          | Runs all debloat modules only                            |
 | `-Silent`           | No console output (ideal for scheduled tasks)            |
 | `-SkipRestorePoint` | Skips system restore point creation                      |
+| `-Profile <name>`   | Runs the module selections in a JSON profile             |
+| `-Rollback`         | Restores registry and service changes from the latest APMS backup |
+| `-ExportDiagnostics`| Creates a local ZIP with logs and reports; can be combined with a run |
+| `-WhatIf`           | Previews selected CLI modules without running them        |
+| `-Confirm`          | Prompts before each CLI module                           |
 
 ---
 
@@ -132,11 +149,28 @@ APMS/
 │   └── drivers_YYYYMMDD_HHmmss.txt      ← Driver inventory
 ├── Reports/
 │   ├── Report_YYYYMMDD_HHmmss.html      ← HTML report
+│   ├── Report_YYYYMMDD_HHmmss.json      ← Structured results
 │   └── Telemetry_YYYYMMDD_HHmmss.json   ← Hardware snapshot
+├── Backups/
+│   └── Changes_YYYYMMDD_HHmmss.jsonl    ← Reversible registry and service settings
 └── settings.json                        ← Persisted preferences
 ```
 
 Logs and reports older than 30 days are deleted automatically on each run.
+
+### Profiles
+
+Profiles are JSON files in `Profiles\`. Copy `safe.json` or `maintenance.json` and edit the boolean `Selections` to create a custom profile. Only known module names and boolean values are accepted.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "APMS.ps1" -Profile safe -Silent
+```
+
+### Restore changes and export diagnostics
+
+The GUI's **Restore Last Changes** button or `-Rollback` restores registry values and service state recorded by APMS's privacy modules. App packages removed by the debloat module are recorded, but Windows does not provide a reliable automatic reinstall path for every package.
+
+Diagnostics archives are created locally under `APMS\Reports\`. They contain logs, reports and OS/PowerShell version details; review the archive for private information before sending it to anyone. APMS does not upload diagnostics.
 
 ---
 
@@ -160,6 +194,9 @@ Unregister-ScheduledTask -TaskName "APMS" -Confirm:$false
 ## Security
 
 - Creates a **system restore point** before running (toggle in Page 3, persists across sessions).
+- Registry and service changes are saved in `APMS\Backups\` so they can be reverted.
+- `-WhatIf` does not run cleanup or debloat modules.
+- Diagnostics export is local-only; review its contents before sharing.
 - Never touches protected paths: `System32`, `WinSxS`, `Program Files`.
 - Skips files locked by the system (`.etl`, `.blf`) and symbolic links.
 - DISM and WinSxS require at least **10 GB of free space** before running.
@@ -172,13 +209,20 @@ Unregister-ScheduledTask -TaskName "APMS" -Confirm:$false
 ```text
 Clean/
 ├── APMS.ps1              ← Main script (GUI + all modules)
+├── APMS.Core.psm1        ← Validated profiles, protected paths and result helpers
+├── Profiles/             ← Editable module selection profiles
 ├── Launch_APMS.bat       ← GUI launcher
 ├── Launch_APMS.vbs       ← Silent background launcher
 ├── CreateShortcut.ps1    ← Creates a desktop shortcut
 ├── APMS.lnk              ← Pre-configured shortcut
 ├── README.md
-├── LICENSE.md
+├── Licence.md
 ├── .gitignore
+├── .github/
+│   └── workflows/
+│       └── powershell.yml
+├── tests/
+│   └── APMS.Core.Tests.ps1
 └── APMS/
     ├── Logs/
     ├── Reports/
@@ -226,4 +270,4 @@ This project is licensed under the **MIT License**.
 
 You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software, as long as the original copyright notice is included.
 
-**Author:** <mwframework.contact@gmail.com>
+**Author:** <pdcstudios.team@gmail.com>
